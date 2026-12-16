@@ -13,7 +13,7 @@ BUCKET = os.environ["FILES_BUCKET"]
 VERSION = os.environ.get("APP_VERSION", "dev")
 
 app = Flask(__name__)
-s3 = boto3.client("s3", region_name=REGION, config=Config(signature_version="s3v4"))
+s3 = boto3.client("s3", region_name=REGION, endpoint_url=f"https://s3.{REGION}.amazonaws.com", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
 table = boto3.resource("dynamodb", region_name=REGION).Table(TABLE)
 
 
