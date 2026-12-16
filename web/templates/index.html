@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anime Vault</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>ANIME<span>VAULT</span></h1>
+    <p>Share your favourite anime screenshots and fan art</p>
+  </header>
+  <main>
+    {% if files %}
+    <div class="grid">
+      {% for f in files %}
+      <article class="card">
+        <div class="media">
+          {% if f.kind == "image" %}
+          <img src="{{ f.preview_url }}" alt="{{ f.filename }}" loading="lazy">
+          {% elif f.kind == "video" %}
+          <video src="{{ f.preview_url }}" controls preload="metadata"></video>
+          {% else %}
+          <div class="placeholder">FILE</div>
+          {% endif %}
+        </div>
+        <div class="info">
+          <h2>{{ f.filename }}</h2>
+          <p>{{ f.description }}</p>
+          <div class="meta">{{ f.size }} &middot; {{ f.uploaded_at }}</div>
+          <a class="button" href="{{ url_for('download', file_id=f.id) }}">Download</a>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">Nothing here yet. Upload your first image through the API.</p>
+    {% endif %}
+  </main>
+  <footer>Served by {{ server }} &middot; version {{ version }}</footer>
+</body>
+</html>
