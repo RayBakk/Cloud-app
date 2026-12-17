@@ -1,0 +1,115 @@
+name: Pipeline 2 - Application
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:      
+
+permissions:
+  id-token: write         
+  contents: read
+
+concurrency:             
+  group: app-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-central-1
+  PROJECT: cloudproj
+  DOCKER: >-
+    docker run --rm -v ${{ github.workspace }}:/work -w /work
+    -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the repository
+        uses: actions/checkout@v5
+
+      - name: Build the worker image
+        run: docker build -t worker .
+
+      - name: Run the unit tests
+        run: $DOCKER worker python3 -m unittest discover -s tests -v
+
+      - name: Debug - show who GitHub says this run is (no secrets printed)
+        if: github.event_name != 'pull_request'
+        run: |
+          RESPONSE=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          RESPONSE="$RESPONSE" python3 - <<'PY'
+          import os, json, base64
+          token = json.loads(os.environ["RESPONSE"])["value"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+          for key in ("sub", "aud", "repository", "ref"):
+              print(key, "=", claims.get(key))
+          PY
+
+      - name: Log in to AWS (OIDC, no stored keys)
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Decide the version and the artifacts bucket
+        if: github.event_name != 'pull_request'
+        run: |
+          ACCOUNT=$($DOCKER worker aws sts get-caller-identity --query Account --output text)
+          echo "ARTIFACTS=artifacts-${ACCOUNT}-${AWS_REGION}" >> "$GITHUB_ENV"
+          echo "VERSION=0.3.${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Release - zip api and web, upload to the artifacts bucket
+        if: github.event_name != 'pull_request'
+        run: $DOCKER -e ARTIFACT_BUCKET="$ARTIFACTS" worker bash scripts/release.sh "$VERSION"
+
+      - name: Update the API (Lambda code only)
+        if: github.event_name != 'pull_request'
+        run: |
+          $DOCKER worker aws lambda update-function-code --function-name "${PROJECT}-api" \
+            --s3-bucket "$ARTIFACTS" --s3-key "api/api-${VERSION}.zip" --query LastModified --output text
+          $DOCKER worker aws lambda wait function-updated --function-name "${PROJECT}-api"
+
+      - name: Record the new version in SSM (the web servers read it)
+        if: github.event_name != 'pull_request'
+        run: |
+          $DOCKER worker aws ssm put-parameter --name "/${PROJECT}/app-version" --value "$VERSION" --overwrite
+
+      - name: Update the web servers, one at a time (Systems Manager, no SSH)
+        if: github.event_name != 'pull_request'
+        run: |
+          CMD_ID=$($DOCKER worker aws ssm send-command \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy app ${VERSION}" \
+            --targets "Key=tag:aws:autoscaling:groupName,Values=${PROJECT}-web-asg" \
+            --max-concurrency 1 --max-errors 0 \
+            --parameters 'commands=["/usr/local/bin/deploy-app"]' \
+            --query Command.CommandId --output text)
+          echo "Command id: $CMD_ID"
+          for i in $(seq 1 60); do
+            STATUS=$($DOCKER worker aws ssm list-commands --command-id "$CMD_ID" --query "Commands[0].Status" --output text)
+            echo "check $i: $STATUS"
+            case "$STATUS" in
+              Success) break ;;
+              Failed|Cancelled|TimedOut)
+                $DOCKER worker aws ssm list-command-invocations --command-id "$CMD_ID" --details \
+                  --query "CommandInvocations[].[InstanceId,Status,CommandPlugins[0].Output]" --output text
+                exit 1 ;;
+            esac
+            sleep 15
+          done
+          [ "$STATUS" = "Success" ] || { echo "Timed out waiting for the deploy"; exit 1; }
+
+      - name: Smoke test - does the site answer?
+        if: github.event_name != 'pull_request'
+        run: |
+          ALB=$($DOCKER worker aws elbv2 describe-load-balancers --names "${PROJECT}-alb" \
+            --query "LoadBalancers[0].DNSName" --output text)
+          echo "Load balancer: $ALB"
+          curl -fsS --retry 10 --retry-delay 10 --retry-all-errors "http://${ALB}/health"
+          echo
+          curl -fsS -o /dev/null -w "main page: HTTP %{http_code}\n" "http://${ALB}/"
+          echo "Deployed version ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
