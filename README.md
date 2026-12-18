@@ -7,9 +7,11 @@ Application code for the Anime Vault project. Two small applications that share 
 | **API** | `api/` | `POST /upload`: validates an image and stores the file (S3) plus filename and description (DynamoDB) | AWS Lambda behind API Gateway |
 | **APP** | `web/` | Website that lists all files and lets you download them (Flask, behind nginx and gunicorn) | EC2 servers in an Auto Scaling Group behind a load balancer |
 
-The infrastructure (Terraform, Ansible, pipelines) lives in a separate repository:
-**cloud-computing-2026-project-raybakk** (school organisation, Thomas More). This repository only contains
-application code and has no secrets and no infrastructure.
+The infrastructure (Terraform, Ansible, pipelines 1 and 3) lives in a separate repository:
+**cloud-computing-2026-project-raybakk** (school organisation, Thomas More):
+https://github.com/ThomasMore-DeNayer-EICT/cloud-computing-2026-project-raybakk
+This repository contains the application code and the application pipeline (pipeline 2). It has no secrets
+and no infrastructure. The design decisions of the whole project are in `docs/DESIGN.md` of the infrastructure repository.
 
 ## Layout
 
@@ -25,6 +27,8 @@ web/
   requirements.txt     flask, gunicorn, boto3
 tests/                 Unit tests (validation and helpers)
 scripts/release.sh     Packages a version and uploads it to the artifacts bucket
+Dockerfile             Worker image the pipeline runs in (Python, AWS CLI, zip)
+.github/workflows/     pipeline2-app.yml: the application pipeline
 ```
 
 ## Run the tests
@@ -35,17 +39,37 @@ No AWS account is needed.
 python3 -m unittest discover -s tests -v
 ```
 
-## Release a new version
+## Pipeline 2: test, release and deploy
 
-A release zips `api/` and `web/` and uploads them to the artifacts bucket as
-`api/api-<version>.zip` and `web/web-<version>.zip`. The infrastructure repository then
-decides which version runs (its `app_version` variable and the SSM parameter `/cloudproj/app-version`).
+On every push to `main` (or by hand from the Actions tab) the pipeline runs inside a Docker container
+built from the `Dockerfile`:
+
+1. **Tests.** If one fails, nothing is deployed. Pull requests only run the tests.
+2. **Release.** `scripts/release.sh` zips `api/` and `web/` as version `0.3.<run number>` and uploads them to the
+   artifacts bucket.
+3. **API.** Only the Lambda code is updated.
+4. **Website.** The new version is written to the SSM parameter `/cloudproj/app-version`, and the web servers
+   re-run their deploy script **one at a time** through AWS Systems Manager (no SSH), so the site keeps answering.
+5. **Smoke test.** The pipeline requests `/health` and the main page over HTTPS. A failure turns the run red.
+
+The pipeline never changes the infrastructure. It logs in to AWS with OIDC (no stored keys) through a role that
+may only upload releases, update this one Lambda, write that one parameter and run the deploy script on the web servers.
+
+**Setup** (once per AWS account): add the repository variable `AWS_ROLE_ARN` (Settings, Secrets and variables, Actions,
+Variables) with the address of the application role that the infrastructure repository's `bootstrap/` folder prints.
+The domain used by the smoke test defaults to `animevault.dpdns.org`; set the variable `SITE_DOMAIN` to change it.
+
+## Manual release (first release in a new account)
+
+The infrastructure needs a first release in the artifacts bucket before its first `terraform apply`
+(see the prerequisites in the infrastructure README). After that, pipeline 2 releases automatically.
 
 ```bash
-ARTIFACT_BUCKET=artifacts-<ACCOUNT>-eu-central-1 ./scripts/release.sh 0.3.0
+ARTIFACT_BUCKET=artifacts-<ACCOUNT>-eu-central-1 ./scripts/release.sh 0.2.0
 ```
 
-Use a new version number each time. The bucket is versioned, so older releases are kept.
+The bucket is versioned, so older releases are kept. The infrastructure repository decides which version a
+fresh environment starts with (its `app_version` variable and the SSM parameter `/cloudproj/app-version`).
 
 ## API
 
@@ -64,6 +88,6 @@ Use a new version number each time. The bucket is versioned, so older releases a
 ## Security notes
 
 - No credentials, keys or passwords in this repository. The code gets AWS access from IAM roles
-  (Lambda execution role, EC2 instance profile).
+  (Lambda execution role, EC2 instance profile), and the pipeline logs in with OIDC.
 - Downloads use short-lived presigned S3 links, the bucket itself stays private.
 - Uploaded filenames are reduced to their base name and file types and sizes are checked before anything is stored.
