@@ -10,13 +10,14 @@ permissions:
   id-token: write         
   contents: read
 
-concurrency:             
+concurrency:              
   group: app-deploy
   cancel-in-progress: false
 
 env:
   AWS_REGION: eu-central-1
   PROJECT: cloudproj
+  SITE_DOMAIN: ${{ vars.SITE_DOMAIN || 'animevault.dpdns.org' }}
   DOCKER: >-
     docker run --rm -v ${{ github.workspace }}:/work -w /work
     -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION
@@ -103,13 +104,11 @@ jobs:
           done
           [ "$STATUS" = "Success" ] || { echo "Timed out waiting for the deploy"; exit 1; }
 
-      - name: Smoke test - does the site answer?
+      - name: Smoke test - does the site answer over HTTPS?
         if: github.event_name != 'pull_request'
         run: |
-          ALB=$($DOCKER worker aws elbv2 describe-load-balancers --names "${PROJECT}-alb" \
-            --query "LoadBalancers[0].DNSName" --output text)
-          echo "Load balancer: $ALB"
-          curl -fsS --retry 10 --retry-delay 10 --retry-all-errors "http://${ALB}/health"
+          echo "Site: https://${SITE_DOMAIN}"
+          curl -fsS --retry 10 --retry-delay 10 --retry-all-errors "https://${SITE_DOMAIN}/health"
           echo
-          curl -fsS -o /dev/null -w "main page: HTTP %{http_code}\n" "http://${ALB}/"
+          curl -fsS -o /dev/null -w "main page: HTTP %{http_code}\n" "https://${SITE_DOMAIN}/"
           echo "Deployed version ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
